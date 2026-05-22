@@ -42,23 +42,11 @@ from omniteleop.app.backend.state_checker import StateChecker
 from omniteleop.app.backend.backend_utils.state_manager import state_manager
 from omniteleop.app.backend.backend_utils.state_publisher import state_publisher
 from omniteleop.app.backend.backend_utils.video_publisher import video_publisher
-
-# ---------------------------------------------------------------------------
-# Optional recorder import — only needed when --record-mode is active
-# ---------------------------------------------------------------------------
-try:
-    from omniteleop.app.backend.mcap_utils import TeleopMcapWriter
-    from omniteleop.app.backend.mcap_utils.episode import (
-        RobotState,
-        RobotAction,
-        JointState,
-        WrenchState,
-    )
-
-    RECORDER_AVAILABLE = True
-except ImportError:
-    RECORDER_AVAILABLE = False
-
+from omniteleop.app.backend.backend_utils.headless_simulator import (
+    HeadlessJointPublisher,
+    HeadlessRobotSimulator,
+    HeadlessStateChecker,
+)
 class TeleopApp:
     """Manages the full teleop stack and exposes a FastAPI server to the frontend."""
 
@@ -67,10 +55,21 @@ class TeleopApp:
         namespace: str = "",
         debug: bool = False,
         rpi_mode: bool = False,
+        headless: bool = False,
     ):
         self.namespace = namespace
         self.debug = debug
         self.rpi_mode = rpi_mode
+        # headless=True: skip all hardware init; use synthetic data throughout.
+        self.headless = headless
+        self._headless_sim: Optional[HeadlessRobotSimulator] = (
+            HeadlessRobotSimulator() if headless else None
+        )
+        # Publishes synthetic joint data onto the dexcomm robot_joints topic so
+        # _on_joints_received picks it up exactly like real hardware would.
+        self._headless_joint_pub: Optional[HeadlessJointPublisher] = (
+            HeadlessJointPublisher(namespace=namespace) if headless else None
+        )
         self.record_mode = False  # set per-launch from /teleop/start body
 
         self.config = get_config()
@@ -646,31 +645,40 @@ class TeleopApp:
         env.update(user_env)
         self._teleop_env = user_env  # store so we can report it in state
 
-        # Re-init StateChecker with ROBOT_NAME from env if provided
-        robot_name = env.get("ROBOT_NAME", "")
-        try:
-            if self.state_checker:
-                self._state_checker_running = False
-                self.state_checker.cleanup()
-            self.state_checker = StateChecker(robot_name, rpi_mode=self.rpi_mode)
-            self._state_checker_running = True
-            self._state_checker_thread = threading.Thread(
-                target=self._state_checker_loop, daemon=True, name="StateCheckerLoop"
-            )
-            self._state_checker_thread.start()
-            logger.info(f"StateChecker initialised (robot={robot_name!r})")
-        except Exception as exc:
-            logger.warning(f"StateChecker init failed: {exc}")
+        # Re-init StateChecker with ROBOT_NAME from env if provided.
+        # In headless mode we keep the _HeadlessStateChecker from initialize().
+        if not self.headless:
+            robot_name = env.get("ROBOT_NAME", "")
+            try:
+                if self.state_checker:
+                    self._state_checker_running = False
+                    self.state_checker.cleanup()
+                self.state_checker = StateChecker(robot_name, rpi_mode=self.rpi_mode)
+                self._state_checker_running = True
+                self._state_checker_thread = threading.Thread(
+                    target=self._state_checker_loop, daemon=True, name="StateCheckerLoop"
+                )
+                self._state_checker_thread.start()
+                logger.info(f"StateChecker initialised (robot={robot_name!r})")
+            except Exception as exc:
+                logger.warning(f"StateChecker init failed: {exc}")
 
         _src = Path(__file__).parents[2]
         ns_args = ["--namespace", self.namespace] if self.namespace else []
         debug_args = ["--debug"] if self.debug else []
+        headless_args = ["--headless"] if self.headless else []
+
+        # In headless mode we still launch command_processor and robot_controller
+        # (the follower stack) but pass --headless so they too skip hardware I/O.
+        # Leader scripts (arm_reader, joycon_reader) are never started headlessly
+        # because there is no physical exoskeleton or JoyCon to read from.
         commands = [
             [
                 sys.executable,
                 str(_src / "follower" / "command_processor.py"),
                 *ns_args,
                 *debug_args,
+                *headless_args,
             ],
             [
                 sys.executable,
@@ -679,9 +687,10 @@ class TeleopApp:
                 *debug_args,
                 "--interpolation-method",
                 "linear",
+                *headless_args,
             ],
         ]
-        if not self.rpi_mode:
+        if not self.rpi_mode and not self.headless:
             commands = [
                 [
                     sys.executable,
@@ -696,6 +705,11 @@ class TeleopApp:
                     *debug_args,
                 ],
             ] + commands
+        elif self.headless:
+            logger.info(
+                "Headless mode: skipping leader scripts (arm_reader, joycon_reader); "
+                "follower scripts launched with --headless flag"
+            )
         else:
             logger.info("RPi mode: skipping leader scripts (arm_reader, joycon_reader)")
 
@@ -750,6 +764,10 @@ class TeleopApp:
         """Terminate all teleop subprocesses and their entire process groups."""
         import signal
 
+        # Stop the headless joint publisher if running
+        if self.headless and self._headless_joint_pub:
+            self._headless_joint_pub.stop()
+
         for proc in self._procs:
             try:
                 os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
@@ -802,7 +820,31 @@ class TeleopApp:
     # =========================================================================
 
     def initialize(self):
-        """Initialize robot interface, state-checker loop, and video publisher."""
+        """Initialize robot interface, state-checker loop, and video publisher.
+
+        In headless mode all hardware calls are skipped; a synthetic simulator
+        is used instead so the rest of the stack runs unchanged.
+        """
+        if self.headless:
+            logger.info("Headless mode: skipping hardware init, using synthetic simulator")
+            self.robot = self._headless_sim  # type: ignore[assignment]
+            self.state_checker = HeadlessStateChecker()
+            self._state_checker_running = True
+            self._state_checker_thread = threading.Thread(
+                target=self._state_checker_loop, daemon=True, name="StateCheckerLoop"
+            )
+            self._state_checker_thread.start()
+            # Publish synthetic joint feedback on the dexcomm robot_joints topic.
+            # _on_joints_received subscribes to this topic, so no backend changes
+            # are needed — it receives data exactly as if robot_controller were running.
+            if self._headless_joint_pub:
+                self._headless_joint_pub.start()
+                logger.info("HeadlessJointPublisher started----------------------------------------------------------------------------")
+            # Feed synthetic camera frames to the video publisher
+            video_publisher.set_frame_callback(self._headless_sim.get_camera_frame)
+            logger.success("Headless mode ready (synthetic data active)")
+            return
+
         logger.info("Initializing robot interface…")
         try:
             robot_configs = get_robot_config()
@@ -952,6 +994,7 @@ class TeleopApp:
     # =========================================================================
 
     def _on_joints_received(self, data: Dict[str, Any]):
+        logger.info(f"Joints received: {data}")
         self._latest_robot_joints = data
 
     def _on_command_received(self, data: Dict[str, Any]):
@@ -1044,6 +1087,8 @@ class TeleopApp:
             self.is_recording = False
 
     def _write_state(self, ts_ns: int):
+        # In headless mode self.robot is the _HeadlessRobotSimulator; writing
+        # synthetic joint state is intentional so the recorder is exercised fully.
         if not self.robot or not self.mcap_writer:
             return
         obs = self._get_robot_state()
@@ -1156,6 +1201,9 @@ class TeleopApp:
         self.mcap_writer.write_action(action_obj, ts_ns)
 
     def _write_cameras(self, ts_ns: int):
+        # Headless mode: camera writes are skipped (no real frames to record).
+        if self.headless:
+            return
         if not self.save_images or not self.robot or not self.mcap_writer:
             return
         camera_name_map = {
@@ -1283,6 +1331,8 @@ class TeleopApp:
         if self.is_recording:
             self._end_episode(is_success=False)
         self._stop_teleop_procs()
+        if self.headless and self._headless_joint_pub:
+            self._headless_joint_pub.stop()
         if self.robot:
             self.robot.shutdown()
         if hasattr(self._node, "shutdown"):
@@ -1309,6 +1359,7 @@ def main(
     namespace: str = "",
     debug: bool = False,
     rpi_mode: bool = False,
+    headless: bool = False,
 ):
     """OmniTeleop App Backend.
 
@@ -1322,11 +1373,21 @@ def main(
         rpi_mode: RPi mode — leader scripts (arm_reader, joycon_reader) are
             assumed to already be running on a remote machine and will NOT be
             started locally. Only follower scripts are launched.
+        headless: Headless mode — no hardware is required. All robot and sensor
+            calls are replaced with a synthetic simulator that emits sinusoidal
+            joint data and a gradient camera stream, allowing the full software
+            stack (WebSocket state, recording pipeline, frontend) to be tested
+            without a physical robot or Dynamixel exoskeleton attached.
+            Mutually exclusive with --rpi-mode.
     """
-    setup_logging(debug)
-    logger.info("OmniTeleop App Backend starting" + (" [rpi-mode]" if rpi_mode else ""))
+    if headless and rpi_mode:
+        raise ValueError("--headless and --rpi-mode are mutually exclusive")
 
-    app = TeleopApp(namespace=namespace, debug=debug, rpi_mode=rpi_mode)
+    setup_logging(debug)
+    mode_tag = " [headless]" if headless else (" [rpi-mode]" if rpi_mode else "")
+    logger.info(f"OmniTeleop App Backend starting{mode_tag}")
+
+    app = TeleopApp(namespace=namespace, debug=debug, rpi_mode=rpi_mode, headless=headless)
     try:
         app.initialize()
         app.run()

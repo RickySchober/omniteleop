@@ -4,7 +4,10 @@
 # Usage:
 #   ./launch.sh                # normal mode
 #   ./launch.sh --rpi-mode     # RPi leader mode (bypasses local hw checks)
+#   ./launch.sh --headless     # headless mode (no hardware; synthetic data for stack testing)
 #   ./launch.sh --port 3000    # custom frontend port (default 5173)
+#
+# Flags are mutually exclusive: --headless and --rpi-mode cannot be combined.
 
 set -euo pipefail
 
@@ -19,18 +22,25 @@ done
 
 PORT=5173
 RPI_FLAG=""
+HEADLESS_FLAG=""
 
-while [[ $# -gt 0 ]]; do
+while [[ "$#" -gt 0 ]]; do
   case "$1" in
-    --rpi-mode) RPI_FLAG="--rpi-mode"; shift ;;
-    --port)     PORT="$2"; shift 2 ;;
-    *)
+    (--rpi-mode)  RPI_FLAG="--rpi-mode"; shift ;;
+    (--headless)  HEADLESS_FLAG="--headless"; shift ;;
+    (--port)      PORT="$2"; shift 2 ;;
+    (*)
       echo "Unknown argument: $1"
-      echo "Usage: $0 [--rpi-mode] [--port N]"
+      echo "Usage: $0 [--rpi-mode | --headless] [--port N]"
       exit 1
       ;;
   esac
 done
+
+if [[ -n "$HEADLESS_FLAG" && -n "$RPI_FLAG" ]]; then
+  echo "Error: --headless and --rpi-mode are mutually exclusive."
+  exit 1
+fi
 
 BACKEND_PID=""
 FRONTEND_PID=""
@@ -60,9 +70,16 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # ── Backend ──────────────────────────────────────────────────────────────────
-echo "→ Starting backend${RPI_FLAG:+ (rpi-mode)}..."
+if [[ -n "$HEADLESS_FLAG" ]]; then
+  echo "→ Starting backend (headless mode — no hardware required)..."
+elif [[ -n "$RPI_FLAG" ]]; then
+  echo "→ Starting backend (rpi-mode)..."
+else
+  echo "→ Starting backend..."
+fi
+
 cd "$REPO_ROOT"
-python -m omniteleop.app.backend.app_backend $RPI_FLAG &
+python -m omniteleop.app.backend.app_backend $RPI_FLAG $HEADLESS_FLAG &
 BACKEND_PID=$!
 
 # ── Frontend ─────────────────────────────────────────────────────────────────
@@ -83,6 +100,7 @@ echo ""
 echo "  Backend  PID : $BACKEND_PID"
 echo "  Frontend PID : $FRONTEND_PID"
 echo "  Frontend URL : http://localhost:${PORT}"
+[[ -n "$HEADLESS_FLAG" ]] && echo "  Mode         : HEADLESS (synthetic joint data, no cameras)"
 echo ""
 echo "  Press Ctrl+C to stop both."
 echo ""
